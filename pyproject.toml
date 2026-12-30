@@ -4,14 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prod-agent"
-version = "0.1.0"
-description = "A small production-shaped agent harness: loop, tools, guardrails, tracing, persistence, evals"
+version = "0.2.0"
+description = "A small production-shaped agent harness: loop, tools, guardrails, tracing, persistence, evals; optional Postgres/pgvector, Redis queue, MCP server"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["openai>=1.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Service mode: Postgres/pgvector store+memory, Redis queue, MCP server.
+# Core install stays openai-only; every infra import is lazy + env-gated.
+infra = ["psycopg[binary]>=3.2", "redis>=5", "mcp>=2.0"]
 
 [project.scripts]
 prod-agent = "prod_agent.cli:main"

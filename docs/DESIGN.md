@@ -25,8 +25,10 @@ approval.
   model calls or depending on sampling luck.
 - *Provider independence*: swapping models/vendors is a config change.
 
-**Non-goals.** Multi-agent orchestration, RAG/vector search, streaming UI,
+**Non-goals.** Multi-agent orchestration, document RAG, streaming UI,
 fine-tuning. Each is a layer that composes with this harness, not part of it.
+(Long-term memory *is* in scope — see §13; it is agent state, not a
+document-retrieval product.)
 
 ## 2. The core split: stateless model, stateful harness
 
@@ -37,8 +39,9 @@ approval policy, persistence, tracing — lives in the harness.
 This split is the whole design, for three reasons:
 
 1. **Testability.** Replace the model with a scripted queue of replies and
-   the entire system becomes deterministic. All 21 tests and 6 eval
-   scenarios run offline in milliseconds.
+   the entire system becomes deterministic. The test suite and 6 eval
+   scenarios run offline in milliseconds (infra integration tests skip
+   when no database/queue is configured).
 2. **Portability.** The harness speaks OpenAI chat format; OpenRouter, a
    direct vendor API, or a self-hosted vLLM endpoint are interchangeable
    behind one small protocol.
@@ -51,6 +54,7 @@ This split is the whole design, for three reasons:
 ```
 append user message
 loop while turns < max_turns:
+    poll steering queue; inject any mid-run user messages
     compact context if over budget
     reply = model.complete(messages, tool_schemas)
     account usage + cost; check token/dollar budgets
@@ -189,15 +193,21 @@ every improvement is unverifiable.
 
 ## 8. Persistence
 
-Sessions (message list + metadata) are stored in SQLite, saved after every
-run, loaded on construction. A new process with the same session id resumes
-the conversation — demonstrated in the demo and covered by tests.
+Sessions (message list + metadata) are saved after every run and loaded on
+construction; a new process with the same session id resumes the
+conversation. Two backends behind one two-method interface (`save`/`load`),
+selected by environment:
 
-SQLite is the right size for single-node; the store interface is two methods
-(`save`/`load`), which is exactly the seam where Postgres (multi-replica,
-row-level locking per session) or Redis (TTL'd ephemeral sessions) slots in.
+- **SQLite** (default): right size for single-node, zero ops.
+- **Postgres** (`DATABASE_URL` set): `sessions` table with messages as
+  JSONB — the harness always reads/writes the whole list, so normalization
+  buys queries we don't run — plus an append-only `transcript_events`
+  table that receives the full trace event stream. Messages get compacted;
+  the transcript doesn't. The session row is also the natural per-session
+  lock unit if two workers ever race one conversation.
+
 What does *not* scale is keeping sessions only in process memory: deploys
-and crashes become data loss.
+and crashes become data loss. See §13 for the full service-mode picture.
 
 ## 9. Evals
 
@@ -224,7 +234,9 @@ in the demo." Seemed is not measured.
 | Dangerous command | Deny rules pre-approval; workspace confinement; sandbox in prod |
 | Prompt injection via tool output | Scan + untrusted-data framing; least-privilege tools; approval on writes |
 | Context overflow | Compaction with aux summary + truncation fallback; result caps |
-| Process crash mid-session | SQLite persistence; resume by session id |
+| Process crash mid-session | Session persistence (SQLite/Postgres); resume by session id |
+| Worker crash mid-job | Job stays `running` in Redis — visible, not silent; reliable-queue ack is the prod fix (§13) |
+| Steering message lost | Steering is a Redis list drained before each model call; survives worker restart |
 | Provider outage / price change | Model behind protocol; swap endpoint/model by config |
 | Silent behavior regression | Offline evals in CI; trace diffing |
 | Approval fatigue | Reads never prompt; deny rules pre-filter |
@@ -235,12 +247,14 @@ What changes at 100×, and what doesn't:
 
 - **Stateless harness replicas** behind a load balancer; session state in
   Postgres; per-session lock or queue so one conversation is processed by
-  one worker at a time.
-- **Async execution**: long runs go on a queue (Celery/SQS); the API returns
-  a run id; clients poll or subscribe. Steering messages (user input
-  mid-run) are polled before each model call.
+  one worker at a time. *(Implemented: §13.)*
+- **Async execution**: long runs go on a queue; enqueue returns a job id;
+  clients poll for the result. Steering messages (user input mid-run) are
+  polled before each model call. *(Implemented with Redis: §13. At larger
+  scale the queue becomes SQS/Temporal; the interface doesn't change.)*
 - **Tool isolation**: shell/code tools in ephemeral microVMs; internal APIs
-  via MCP with per-tool credentials and rate limits.
+  via MCP with per-tool credentials and rate limits. *(MCP server
+  implemented: §13; microVM sandboxing is not.)*
 - **Model routing**: cheap model for routing/summarization, strong model
   for the main loop; fallbacks on provider errors; prompt caching for the
   system prompt + tool schemas (the stable prefix).
@@ -266,3 +280,74 @@ are the invariants; everything else is plumbing.
 - **Approval is synchronous.** A human in the loop caps throughput; the
   answer is risk-tiering (auto-approve low-risk writes with audit), not
   removing the gate.
+
+
+## 13. Service mode: from single-node to a deployable service
+
+Everything above runs in one process with files on disk. Service mode is
+the same harness with each stateful seam swapped for shared infrastructure,
+selected purely by environment — no code path forks:
+
+| Seam | Single-node default | Service mode | Selected by |
+|---|---|---|---|
+| Session store | SQLite file | Postgres `sessions` (JSONB) | `DATABASE_URL` |
+| Audit transcript | JSONL file | + Postgres `transcript_events` | `DATABASE_URL` |
+| Long-term memory | JSONL + keyword recall | pgvector cosine recall | `DATABASE_URL` |
+| Job queue | in-process | Redis lists + job hashes | `REDIS_URL` |
+| Steering | in-process list | Redis list per session | `REDIS_URL` |
+| Tool exposure | in-process registry | MCP server over stdio | `prod-agent mcp` |
+
+`docker compose up` runs the whole shape: stateless worker replicas,
+Postgres (pgvector image), Redis with AOF persistence, healthchecks
+gating worker start. Workers scale horizontally because they hold no
+state — sessions, memory, jobs, and steering all live in the datastores.
+
+Decisions worth defending:
+
+- **One database, three jobs.** Sessions, transcript, and vector memory
+  share Postgres. At this scale a separate vector database is operational
+  cost without benefit; pgvector cosine search over an HNSW index is
+  plenty until memory reaches millions of rows or needs hybrid
+  (keyword+vector) ranking with dedicated infrastructure.
+- **Embeddings are a versioned dependency.** The memory table records
+  which embedder wrote each row, and startup checks both the recorded
+  embedder and the column dimension against the configured one, refusing
+  to mix embedding spaces — silently comparing vectors from two models
+  returns confident garbage. (The dimension check exists because the
+  row check alone missed an empty table created by a different embedder;
+  found in live verification, fixed same day.)
+  Switching embedders means a new table and re-embedding, planned, not
+  accidental. A deterministic hash embedder exists as an offline stand-in
+  so the pgvector path runs without network; it is labeled as such
+  everywhere because it has no semantics beyond shared tokens.
+- **Raw Redis, no Celery.** The semantics needed — enqueue, blocking
+  dequeue, status/result hash, steering list — are four commands.
+  Celery buys scheduling, retries, and routing we don't use yet. The
+  honest limit: list-pop is at-most-once, so a worker crashing mid-run
+  leaves the job visibly `running` rather than silently lost; the
+  production fix is a reliable-queue pattern (pop-to-processing-list +
+  ack + visibility timeout) or a managed broker, behind the same
+  `JobQueue` interface.
+- **Consent travels with the job.** Interactive approval doesn't exist in
+  a worker, so write approval is captured at enqueue time
+  (`--approve-writes` on the job) or writes are denied with a reason the
+  model can adapt to. `remember` is risk-tiered auto-approved in both
+  modes: it writes state, but prompting for every memory write trains
+  blind approval, which defeats the gate for consequential writes.
+- **MCP exposure doesn't weaken policy.** The MCP server publishes the
+  registry with `readOnlyHint` annotations and routes calls through the
+  identical `execute_tool` path — deny rules, workspace confinement,
+  injection scan, caps. With no human attached, writes are denied by
+  default; enabling them is an explicit operator decision
+  (`PROD_AGENT_MCP_APPROVE_WRITES=1`), appropriate only when the MCP
+  client provides its own approval UI.
+- **Optional dependencies stay optional.** psycopg/redis/mcp live in the
+  `[infra]` extra and are imported lazily behind env checks. The core
+  install is still one dependency; tests for infra skip cleanly when no
+  services are configured, and run against real services when they are.
+
+What service mode does *not* solve yet: per-session concurrency (two jobs
+for one session can interleave — needs a session lock or partitioned
+queue), worker-crash job recovery (above), MCP auth/rate-limiting (stdio
+is local-trust; HTTP transport would need both), and memory lifecycle
+(dedupe, expiry, conflict resolution — recall quality decays without it).

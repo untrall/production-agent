@@ -68,3 +68,19 @@ class SessionStore:
 
     def close(self) -> None:
         self._db.close()
+
+
+def store_from_env(sqlite_path: str | Path):
+    """Postgres when DATABASE_URL is set, SQLite otherwise.
+
+    The harness only sees save/load, so swapping backends is a deployment
+    decision, not a code change — that was the point of the seam.
+    """
+    import os
+
+    dsn = os.environ.get("DATABASE_URL")
+    if dsn:
+        from .pg_store import PostgresSessionStore
+
+        return PostgresSessionStore(dsn)
+    return SessionStore(sqlite_path)

@@ -1,0 +1,72 @@
+# Service mode: agent worker + Postgres/pgvector + Redis.
+#
+#   cp .env.example .env   # fill in OPENROUTER_API_KEY (+ Langfuse keys)
+#   docker compose up --build
+#   docker compose run --rm app enqueue "summarize notes.txt" --session demo --approve-writes
+#   docker compose run --rm app result <job-id>
+#
+# Sessions/transcript/memory live in Postgres; jobs/steering in Redis.
+# The app container is stateless — scale workers with
+# `docker compose up --scale worker=3`.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: prod_agent
+      POSTGRES_USER: prod_agent
+      # Local-dev credential only; use a real secret manager anywhere else.
+      POSTGRES_PASSWORD: prod_agent_dev
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prod_agent -d prod_agent"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  worker:
+    build: .
+    command: ["worker", "--workspace", "/workspace"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://prod_agent:prod_agent_dev@postgres:5432/prod_agent
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - workspace:/workspace
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # One-shot CLI container for enqueue/result/steer/chat against the stack.
+  app:
+    build: .
+    profiles: ["cli"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://prod_agent:prod_agent_dev@postgres:5432/prod_agent
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - workspace:/workspace
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  redisdata:
+  workspace:
