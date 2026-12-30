@@ -14,10 +14,20 @@ from pathlib import Path
 
 from . import evals
 from .harness import Agent, AgentConfig
+from .langfuse_export import LangfuseExporter, exporter_from_env
 from .model import OpenRouterClient, ScriptedModel
 from .store import SessionStore
 from .tools import builtin_tools
 from .trace import TraceRecorder, format_trace, load_trace
+
+
+def _langfuse() -> LangfuseExporter | None:
+    """Exporter iff LANGFUSE_* keys are set; JSONL-only otherwise."""
+    exporter = exporter_from_env()
+    if exporter is not None:
+        host = os.environ.get("LANGFUSE_HOST") or os.environ.get("LANGFUSE_BASE_URL")
+        print(f"langfuse export on -> {host or 'https://cloud.langfuse.com'}")
+    return exporter
 
 
 def _console_approve(name: str, args: dict) -> tuple[bool, str]:
@@ -46,13 +56,15 @@ def demo() -> int:
                  "so I changed nothing."},
     ]
     approvals = iter([(False, "review it with me first")])
+    exporter = _langfuse()
     agent = Agent(
         model=ScriptedModel(steps),
         tools=builtin_tools(workspace),
         config=AgentConfig(mode="confirm"),
         approve=lambda name, args: next(approvals),
         store=store,
-        trace=TraceRecorder(trace_path, "demo-session"),
+        trace=TraceRecorder(trace_path, "demo-session",
+                            exporters=[exporter] if exporter else []),
         session_id="demo-session",
     )
     result = agent.send("Read plan.txt, clean up, and write a summary.")
@@ -70,6 +82,8 @@ def demo() -> int:
         store=store,
         session_id="demo-session",
     )
+    if exporter is not None:
+        print(f"langfuse trace: {exporter.last_trace_id or exporter.last_error}")
     print(f"\nresumed session: {agent2.resumed}, "
           f"{len(agent2.messages)} messages restored from SQLite")
     print(f"agent> {agent2.send('Do you remember the plan?').text}")
@@ -82,6 +96,7 @@ def chat(model_name: str, workspace: str) -> int:
         print("OPENROUTER_API_KEY is not set; export it first (see .env.example).")
         return 2
     store = SessionStore(Path(workspace) / ".prod-agent" / "sessions.db")
+    exporter = _langfuse()
     agent = Agent(
         model=OpenRouterClient(model=model_name),
         aux_model=OpenRouterClient(model=model_name),
@@ -89,7 +104,8 @@ def chat(model_name: str, workspace: str) -> int:
         config=AgentConfig(mode="confirm"),
         approve=_console_approve,
         store=store,
-        trace=TraceRecorder(Path(workspace) / ".prod-agent" / "trace.jsonl", "chat"),
+        trace=TraceRecorder(Path(workspace) / ".prod-agent" / "trace.jsonl", "chat",
+                            exporters=[exporter] if exporter else []),
         session_id="chat",
     )
     print(f"chat with {model_name}; Ctrl-D to exit. Write tools ask for approval.")
@@ -105,6 +121,8 @@ def chat(model_name: str, workspace: str) -> int:
         print(f"agent> {result.text}")
         print(f"  [{result.status}, {result.turns} turns, "
               f"{result.usage.total} tokens, ${result.cost_usd:.4f}]")
+        if exporter is not None:
+            print(f"  [langfuse trace: {exporter.last_trace_id or exporter.last_error}]")
 
 
 def main(argv: list[str] | None = None) -> int:

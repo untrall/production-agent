@@ -156,11 +156,32 @@ id, tokens, cost, and latency. A small renderer prints the trace as a tree
 for terminal debugging.
 
 Why JSONL first: zero dependencies, grep-able, append-only, and the event
-schema maps 1:1 onto OpenTelemetry spans. The production path is mechanical:
-emit the same events through an OTel SDK → OTel Collector → Langfuse (LLM
-trace UI, prompt management, eval scoring) or Jaeger/Prometheus for generic
-infra. The design decision that matters is *what* you record — per-call
-cost and denial reasons included — not which vendor renders it.
+schema maps 1:1 onto OpenTelemetry spans. The design decision that matters
+is *what* you record — per-call cost and denial reasons included — not
+which vendor renders it.
+
+That mapping is now wired, not just described (`langfuse_export.py`). When
+`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` are set, the recorder fans the
+same events out to Langfuse (Cloud or self-hosted) via its ingestion API:
+
+| Harness event | Langfuse object |
+|---|---|
+| one run (`run_start`…`run_end`) | trace + root `agent` observation (input, output, status/turns/cost metadata, session id) |
+| `model_call` | `generation` observation (model, capped input snapshot, output, token usage, cost) |
+| `tool_call` + `tool_result` | `tool` observation (args in, result out, status; denials = WARNING) |
+| `approval` / `guardrail` / `compaction` | `event` / `guardrail` observation (with reason/detail metadata) |
+
+Three choices worth defending: (1) **JSONL stays the always-on sink** —
+Langfuse is additive, so no keys or a Langfuse outage changes nothing
+about the run; export errors are captured, never raised into the loop.
+(2) **Batch at run end**, not per event — observability adds no latency
+to model/tool calls. (3) **Stdlib HTTP speaking OTLP JSON, no SDK** —
+one POST per run doesn't justify an SDK dependency tree; the
+event→object mapping is the portable part, and swapping in the SDK or an
+OTel Collector later touches only the client class. Honest limit: model
+inputs are capped snapshots (6k chars), so the trace shows *what kind* of
+context produced a reply, not a byte-exact replay — the session store
+holds the full message list.
 
 Rule of thumb I'd defend in an interview: **trace first**. Agent behavior is
 nondeterministic; without a trace, every bug report is unreproducible and
@@ -223,7 +244,7 @@ What changes at 100×, and what doesn't:
 - **Model routing**: cheap model for routing/summarization, strong model
   for the main loop; fallbacks on provider errors; prompt caching for the
   system prompt + tool schemas (the stable prefix).
-- **Observability**: OTel → Collector → Langfuse; cost/latency/success
+- **Observability**: Langfuse exporter (wired) behind an OTel Collector at scale; cost/latency/success
   dashboards; alerting on denial-rate and malformed-rate spikes (both are
   leading indicators of model or prompt regressions).
 - **Evals in the deploy pipeline**: offline suite gates merge; live suite

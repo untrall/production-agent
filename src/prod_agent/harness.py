@@ -95,6 +95,10 @@ class Agent:
     # ------------------------------------------------------------------ run
 
     def send(self, user_text: str) -> RunResult:
+        self.trace.emit(
+            "run_start", user_text=user_text,
+            mode=self.config.mode, model=self.model.model,
+        )
         hits = scan_injection(user_text)
         if hits:
             self.trace.emit("guardrail", check="injection", detail=f"user input: {hits}")
@@ -120,6 +124,10 @@ class Agent:
                 completion_tokens=reply.usage.completion_tokens,
                 cost_usd=round(call_cost, 6),
                 latency_ms=round(reply.latency_ms, 1),
+                # Capped snapshots for trace UIs (Langfuse generations);
+                # the full message list lives in the session store.
+                input=json.dumps(self.messages, ensure_ascii=False)[:6000],
+                output=reply.message,
             )
             if usage.total > self.config.token_budget:
                 status, text = "token_budget", "Stopped: token budget exceeded."
@@ -160,6 +168,7 @@ class Agent:
             turns=turns,
             total_tokens=usage.total,
             total_cost_usd=round(cost, 6),
+            output=text,
         )
         return RunResult(text=text, status=status, turns=turns, usage=usage, cost_usd=cost)
 

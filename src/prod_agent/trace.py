@@ -17,9 +17,18 @@ from typing import Any
 
 
 class TraceRecorder:
-    def __init__(self, path: str | Path | None, session_id: str) -> None:
+    """Append-only JSONL sink, plus optional fan-out to exporters.
+
+    Exporters (e.g. langfuse_export.LangfuseExporter) receive every event
+    via ``on_event``; JSONL stays the always-on local record regardless of
+    whether any exporter is configured or reachable.
+    """
+
+    def __init__(self, path: str | Path | None, session_id: str,
+                 exporters: list[Any] | None = None) -> None:
         self.path = Path(path) if path else None
         self.session_id = session_id
+        self.exporters = exporters or []
         self.events: list[dict[str, Any]] = []
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -35,6 +44,8 @@ class TraceRecorder:
         if self.path:
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        for exporter in self.exporters:
+            exporter.on_event(event)
         return event
 
     def kinds(self) -> list[str]:
@@ -80,6 +91,8 @@ def format_trace(events: list[dict[str, Any]]) -> str:
                 f"compaction  {e.get('before_tokens')} -> {e.get('after_tokens')} "
                 f"tokens via {e.get('method')}"
             )
+        elif kind == "run_start":
+            lines.append(f"run_start   {_short(e.get('user_text'))}")
         elif kind == "run_end":
             lines.append(
                 f"run_end     status={e.get('status')} turns={e.get('turns')} "
